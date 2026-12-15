@@ -82,6 +82,9 @@ const botConversationSchema = new mongoose.Schema({
   chatId: { type: String, unique: true, required: true },
   step: { type: String, default: '' },
   fullName: { type: String, default: '' },
+  customerName: { type: String, default: '' },
+  reportId: { type: String, default: '' },
+  resultDate: { type: String, default: '' },
   fileName: { type: String, default: '' },
   pdfFileId: { type: mongoose.Schema.Types.ObjectId, default: null },
   updatedAt: { type: Date, default: Date.now },
@@ -482,10 +485,28 @@ async function start() {
 }
 
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: !process.env.VERCEL });
+const ADMIN_CHAT_IDS = new Set(
+  (process.env.ADMIN_CHAT_IDS || '')
+    .split(',')
+    .map(id => id.trim())
+    .filter(Boolean)
+);
+
+function isAdminUpdate(update) {
+  const userId = update?.from?.id;
+  const chat = update?.message?.chat || update?.chat;
+  return Boolean(
+    userId !== undefined &&
+    chat?.type === 'private' &&
+    ADMIN_CHAT_IDS.has(String(userId))
+  );
+}
+
 const pendingTelegramTasks = new Set();
 
 function trackTelegramTask(handler, eventName) {
   return (...args) => {
+    if (!isAdminUpdate(args[0])) return Promise.resolve();
     const task = Promise.resolve().then(() => handler(...args));
     pendingTelegramTasks.add(task);
     task.catch(error => console.error(`Telegram ${eventName} handler xatosi:`, error))
@@ -536,6 +557,12 @@ if (process.env.BOT_TOKEN) {
     };
     if (state.fullName) update.$set.fullName = state.fullName;
     else update.$unset.fullName = '';
+    if (state.customerName) update.$set.customerName = state.customerName;
+    else update.$unset.customerName = '';
+    if (state.reportId) update.$set.reportId = state.reportId;
+    else update.$unset.reportId = '';
+    if (state.resultDate) update.$set.resultDate = state.resultDate;
+    else update.$unset.resultDate = '';
     if (state.fileName) update.$set.fileName = state.fileName;
     else update.$unset.fileName = '';
     if (pdfFileId) update.$set.pdfFileId = pdfFileId;
@@ -589,10 +616,11 @@ if (process.env.BOT_TOKEN) {
     const chatId = String(msg.chat.id);
     try {
       await ensureMongo();
-      const user = await User.findOne({ chatId: String(msg.from?.id ?? msg.chat.id) }).lean();
-      if (user) return await sendRegisteredMenu(chatId);
-      await setBotConversation(chatId, { step: 'name' });
-      await bot.sendMessage(chatId, 'AgroKimyo tizimiga xush kelibsiz! Ro‘yxatdan o‘tish uchun to‘liq ism-familyangizni yuboring.');
+      await saveTelegramUser(msg, {
+        fullName: telegramFullName(msg.from),
+        phone: '',
+      });
+      await sendRegisteredMenu(chatId);
     } catch (error) {
       await reportTelegramError('/start', chatId, error);
     }
@@ -602,10 +630,11 @@ if (process.env.BOT_TOKEN) {
     const chatId = String(msg.chat.id);
     try {
       await ensureMongo();
-      const user = await User.findOne({ chatId: String(msg.from?.id ?? msg.chat.id) }).lean();
-      if (user) return await sendRegisteredMenu(chatId);
-      await setBotConversation(chatId, { step: 'name' });
-      await bot.sendMessage(chatId, 'Ro‘yxatdan o‘tishni boshlaymiz. To‘liq ism-familyangizni yuboring.');
+      await saveTelegramUser(msg, {
+        fullName: telegramFullName(msg.from),
+        phone: '',
+      });
+      await sendRegisteredMenu(chatId);
     } catch (error) {
       await reportTelegramError('/register', chatId, error);
     }
@@ -637,55 +666,92 @@ if (process.env.BOT_TOKEN) {
     try {
       const state = await getBotConversation(chatId);
       if (!state) return;
-      if (state.step === 'name') {
-        state.fullName = msg.text.trim() || telegramFullName(msg.from);
-        state.step = 'phone';
-        await setBotConversation(chatId, state);
-        await bot.sendMessage(chatId, 'Telefon raqamingizni kiriting, masalan: +998901234567.', {
-          reply_markup: { keyboard: [[{ text: '📱 Telefon raqamni yuborish', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
-        });
-        return;
-      }
-      if (state.step === 'phone') {
-        await ensureMongo();
-        await saveTelegramUser(msg, { fullName: state.fullName, phone: msg.text });
-        await deleteBotConversation(chatId);
-        await sendRegisteredMenu(chatId);
-        return;
-      }
       if (state.step === 'reportId' && state.pdfFileId) {
         const reportId = normalizeReportId(msg.text);
         if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
           await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda. Masalan: SW26112026-4807-9979-9981');
           return;
         }
+
+        state.reportId = reportId;
+        state.step = 'customerName';
+        await setBotConversation(chatId, state);
+        await bot.sendMessage(chatId, 'Mijozning hujjatdagi haqiqiy ism-familyasini kiriting:');
+        return;
+      }
+
+      if (state.step === 'customerName' && state.pdfFileId) {
+        const customerName = msg.text.trim();
+        if (customerName.length < 2 || customerName.length > 150) {
+          await bot.sendMessage(chatId, 'Ism-familya 2 dan 150 tagacha belgidan iborat bo‘lishi kerak.');
+          return;
+        }
+
+        state.customerName = customerName;
+        state.step = 'resultDate';
+        await setBotConversation(chatId, state);
+        await bot.sendMessage(chatId, 'Tahlil sanasini kiriting (DD.MM.YYYY), masalan: 15.12.2026');
+        return;
+      }
+
+      if (state.step === 'resultDate' && state.pdfFileId) {
+        const dateMatch = msg.text.trim().match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+        if (!dateMatch) {
+          await bot.sendMessage(chatId, 'Sana formati noto‘g‘ri. DD.MM.YYYY ko‘rinishida kiriting. Masalan: 15.12.2026');
+          return;
+        }
+
+        const day = Number(dateMatch[1]);
+        const month = Number(dateMatch[2]);
+        const year = Number(dateMatch[3]);
+        const resultDate = new Date(Date.UTC(year, month - 1, day));
+
+        if (
+          resultDate.getUTCFullYear() !== year ||
+          resultDate.getUTCMonth() !== month - 1 ||
+          resultDate.getUTCDate() !== day
+        ) {
+          await bot.sendMessage(chatId, 'Bunday sana mavjud emas. Sanani qayta kiriting.');
+          return;
+        }
+
         await ensureMongo();
         const user = await User.findOne({ chatId });
         if (!user) {
-          await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
+          await bot.sendMessage(chatId, 'Admin sessiyasi topilmadi. /start buyrug‘ini bosing.');
           await deleteBotConversation(chatId);
           return;
         }
-        await bot.sendMessage(chatId, 'PDF qayta ishlanmoqda…');
+
+        await bot.sendMessage(chatId, 'PDF QR-kod bilan tayyorlanmoqda…');
         const baseUrl = publicBaseUrl({ protocol: 'http', get: () => `localhost:${port}` });
-        const reportUrl = `${baseUrl}/report/${encodeURIComponent(reportId)}`;
+        const reportUrl = `${baseUrl}/report/${encodeURIComponent(state.reportId)}`;
         const originalPdf = await readPdf(state.pdfFileId);
         const qrPdf = await embedReportQr(originalPdf, reportUrl);
         const fileId = await storePdf(Buffer.from(qrPdf));
-        await Report.findOneAndUpdate({ reportId }, {
-          reportId,
-          customerName: user.fullName,
+
+        await Report.findOneAndUpdate({ reportId: state.reportId }, {
+          reportId: state.reportId,
+          customerName: state.customerName,
           analysisType: 'Tahlil natijasi',
           status: 'tayyor',
-          resultDate: new Date(),
+          resultDate,
           pdfFileId: fileId,
-          originalName: state.fileName || `${reportId}.pdf`,
+          originalName: state.fileName || `${state.reportId}.pdf`,
           telegramChatId: chatId,
           updatedAt: new Date(),
         }, { upsert: true, new: true, setDefaultsOnInsert: true });
-        await bot.sendDocument(chatId, Buffer.from(qrPdf), { caption: `Tayyor! Hujjat kodi: ${reportId}\nSahifa havolasi: ${reportUrl}` }, { filename: `${reportId}-QR.pdf`, contentType: 'application/pdf' });
+
+        await bot.sendDocument(
+          chatId,
+          Buffer.from(qrPdf),
+          { caption: `Tayyor! Hujjat kodi: ${state.reportId}\nMijoz: ${state.customerName}\nTahlil sanasi: ${state.resultDate}\nSahifa havolasi: ${reportUrl}` },
+          { filename: `${state.reportId}-QR.pdf`, contentType: 'application/pdf' }
+        );
+
         await deleteBotConversation(chatId);
         await sendRegisteredMenu(chatId);
+        return;
       }
     } catch (error) {
       await reportTelegramError('xabarni qayta ishlash', chatId, error);
@@ -697,7 +763,7 @@ if (process.env.BOT_TOKEN) {
     await ensureMongo();
     const user = await User.findOne({ chatId });
     if (!user) {
-      await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘tib, ismingiz va telefon raqamingizni yuboring.');
+      await bot.sendMessage(chatId, 'Admin sessiyasi topilmadi. /start buyrug‘ini bosing.');
       return;
     }
     if (!msg.document.file_name || !msg.document.file_name.toLowerCase().endsWith('.pdf')) {
@@ -733,7 +799,7 @@ if (process.env.BOT_TOKEN) {
   }
 
   async function sendRegisteredMenu(chatId) {
-    await bot.sendMessage(chatId, 'Siz ro‘yxatdan o‘tgan foydalanuvchisiz.', { reply_markup: { remove_keyboard: true } });
+    await bot.sendMessage(chatId, 'Admin paneliga xush kelibsiz.', { reply_markup: { remove_keyboard: true } });
     await mainMenu(chatId);
   }
 
@@ -761,7 +827,7 @@ if (process.env.BOT_TOKEN) {
       await ensureMongo();
       const user = await User.findOne({ chatId }).lean();
       if (!user) {
-        await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
+        await bot.sendMessage(chatId, 'Admin sessiyasi topilmadi. /start buyrug‘ini bosing.');
         return;
       }
       await setBotConversation(chatId, { step: 'waitingPdf' });
