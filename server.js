@@ -730,10 +730,19 @@ if (process.env.BOT_TOKEN) {
         const qrPdf = await embedReportQr(originalPdf, reportUrl);
         const fileId = await storePdf(Buffer.from(qrPdf));
 
+        const previousReport = await Report.findOne({ reportId: state.reportId })
+          .select('orderNumber')
+          .lean();
+
+        const orderNumber = previousReport?.orderNumber ||
+          '#' + String(Math.floor(10000 + Math.random() * 90000));
+
         await Report.findOneAndUpdate({ reportId: state.reportId }, {
           reportId: state.reportId,
           customerName: state.customerName,
           analysisType: 'Tahlil natijasi',
+          orderNumber,
+          protocolCode: state.reportId,
           status: 'tayyor',
           resultDate,
           pdfFileId: fileId,
